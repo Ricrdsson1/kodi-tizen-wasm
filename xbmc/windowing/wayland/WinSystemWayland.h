@@ -125,6 +125,12 @@ protected:
 
   void PrepareFramePresentation();
   void FinishFramePresentation();
+  /**
+   * Waits for the next vblank in place of a buffer swap, for a frame that draws nothing.
+   * A compositor that calls back only when it repaints paces such frames through the frame
+   * callback that PrepareFramePresentation() waits for, so this does nothing by default.
+   */
+  virtual void WaitForVBlank() {}
   virtual void SetContextSize(CSizeInt size) = 0;
   virtual IShellSurface* CreateShellSurface(const std::string& name);
 
