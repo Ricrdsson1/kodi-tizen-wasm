@@ -27,12 +27,14 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <optional>
 #include <regex>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include <csignal>
@@ -235,6 +237,110 @@ CHDRCapabilities TvHdrCapabilities()
 namespace KODI::WINDOWING::WAYLAND
 {
 
+// Vblank events of the TV's display manager, through libtdm-client, which the TV's EGL
+// loads too. Its header is not in the rootstrap: this is the API of Tizen 6.5's.
+struct CWinSystemWaylandTizen::TdmVBlank
+{
+  using Handler = void (*)(void* vblank,
+                           int error,
+                           unsigned int sequence,
+                           unsigned int tvSec,
+                           unsigned int tvUsec,
+                           void* userData);
+
+  static std::unique_ptr<TdmVBlank> TryCreate();
+  ~TdmVBlank();
+
+  void* library{nullptr};
+  void* client{nullptr};
+  void* vblank{nullptr};
+  bool arrived{false};
+  void (*clientDestroy)(void*){nullptr};
+  void (*vblankDestroy)(void*){nullptr};
+  int (*vblankWait)(void*, unsigned int, Handler, void*){nullptr};
+  int (*handleEventsTimeout)(void*, int){nullptr};
+};
+
+std::unique_ptr<CWinSystemWaylandTizen::TdmVBlank> CWinSystemWaylandTizen::TdmVBlank::TryCreate()
+{
+  auto tdm = std::make_unique<TdmVBlank>();
+  tdm->library = dlopen("libtdm-client.so.0", RTLD_NOW);
+  if (!tdm->library)
+  {
+    CLog::Log(LOGWARNING, "Tizen: no vblank events of the display: {}", dlerror());
+    return {};
+  }
+  void* (*create)(int*){nullptr};
+  void* (*getOutput)(void*, char*, int*){nullptr};
+  void* (*createVBlank)(void*, int*){nullptr};
+  int (*setEnableFake)(void*, unsigned int){nullptr};
+  auto resolve = [&tdm](auto& fn, const char* name)
+  {
+    fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(tdm->library, name));
+    return fn != nullptr;
+  };
+  if (!resolve(create, "tdm_client_create") || !resolve(getOutput, "tdm_client_get_output") ||
+      !resolve(createVBlank, "tdm_client_output_create_vblank") ||
+      !resolve(setEnableFake, "tdm_client_vblank_set_enable_fake") ||
+      !resolve(tdm->clientDestroy, "tdm_client_destroy") ||
+      !resolve(tdm->vblankDestroy, "tdm_client_vblank_destroy") ||
+      !resolve(tdm->vblankWait, "tdm_client_vblank_wait") ||
+      !resolve(tdm->handleEventsTimeout, "tdm_client_handle_events_timeout"))
+  {
+    CLog::Log(LOGWARNING, "Tizen: libtdm-client lacks a function");
+    return {};
+  }
+
+  int error = 0;
+  tdm->client = create(&error);
+  void* output = tdm->client ? getOutput(tdm->client, const_cast<char*>("primary"), &error) : nullptr;
+  tdm->vblank = output ? createVBlank(output, &error) : nullptr;
+  if (!tdm->vblank)
+  {
+    CLog::Log(LOGWARNING, "Tizen: no vblank events of the display: error {}", error);
+    return {};
+  }
+  // Vblanks keep coming while the screen is off
+  setEnableFake(tdm->vblank, 1);
+  return tdm;
+}
+
+CWinSystemWaylandTizen::TdmVBlank::~TdmVBlank()
+{
+  if (vblank)
+    vblankDestroy(vblank);
+  if (client)
+    clientDestroy(client);
+  if (library)
+    dlclose(library);
+}
+
+CWinSystemWaylandTizen::CWinSystemWaylandTizen() = default;
+CWinSystemWaylandTizen::~CWinSystemWaylandTizen() noexcept = default;
+
+void CWinSystemWaylandTizen::WaitForVBlank()
+{
+  if (!m_vblank)
+    return;
+
+  m_vblank->arrived = false;
+  const auto onVBlank = [](void*, int, unsigned int, unsigned int, unsigned int, void* arrived)
+  { *static_cast<bool*>(arrived) = true; };
+  if (m_vblank->vblankWait(m_vblank->vblank, 1, onVBlank, &m_vblank->arrived) != 0)
+    return;
+
+  // No longer than PrepareFramePresentation() waits for the frame callback
+  const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+  while (!m_vblank->arrived)
+  {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          end - std::chrono::steady_clock::now())
+                          .count();
+    if (left <= 0 || m_vblank->handleEventsTimeout(m_vblank->client, static_cast<int>(left)) != 0)
+      break;
+  }
+}
+
 bool CWinSystemWaylandTizen::InitWindowSystem()
 {
   // Which software the TV runs, as its version number is not given to apps
@@ -253,6 +359,7 @@ bool CWinSystemWaylandTizen::InitWindowSystem()
     CRendererTizen::Register();
 
   m_hdrCaps = TvHdrCapabilities();
+  m_vblank = TdmVBlank::TryCreate();
 
   if (pipe2(m_lifecyclePipe, O_CLOEXEC) == 0)
   {
@@ -279,6 +386,7 @@ bool CWinSystemWaylandTizen::DestroyWindowSystem()
     close(m_lifecyclePipe[0]);
   }
 
+  m_vblank.reset();
   m_tizenResource = wayland::tizen_resource_t{};
   m_visibility = wayland::tizen_visibility_t{};
   m_policy = wayland::tizen_policy_t{};

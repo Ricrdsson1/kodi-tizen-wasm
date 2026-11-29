@@ -35,6 +35,8 @@ namespace KODI::WINDOWING::WAYLAND
 class CWinSystemWaylandTizen : public CWinSystemWayland, public IRawInputHandlerKeyboard
 {
 public:
+  CWinSystemWaylandTizen();
+  ~CWinSystemWaylandTizen() noexcept override;
   bool InitWindowSystem() override;
   bool DestroyWindowSystem() override;
   bool CreateNewWindow(const std::string& name, bool fullScreen, RESOLUTION_INFO& res) override;
@@ -57,8 +59,15 @@ protected:
   std::unique_ptr<CSeat> CreateSeat(std::uint32_t name, wayland::seat_t& seat) override;
   void ApplyOpaqueRegion() override;
   void OnConfigure(std::uint32_t serial, CSizeInt size, IShellSurface::StateBitset state) override;
+  /*!
+   * The compositor of a TV calls back at once for a commit that changes nothing, so the
+   * vblank comes from the TV's display manager.
+   */
+  void WaitForVBlank() override;
 
 private:
+  struct TdmVBlank;
+
   void GrabRemoteKeys();
   void WatchLifecycle();
   void OnLifecycleEvent(char event);
@@ -80,6 +89,8 @@ private:
   //! OnLifecycleEvent()).
   int m_lifecyclePipe[2]{-1, -1};
   std::thread m_lifecycleThread;
+
+  std::unique_ptr<TdmVBlank> m_vblank;
 };
 
 } // namespace KODI::WINDOWING::WAYLAND

@@ -153,6 +153,8 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
   }
   else
   {
+    WaitForVBlank();
+
     // For presentation feedback: Get notification of the next vblank even
     // when contents did not change
     GetMainSurface().commit();
